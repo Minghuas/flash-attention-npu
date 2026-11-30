@@ -76,6 +76,7 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
     static constexpr uint32_t COORD_DIM0 = 0;
     static constexpr uint32_t COORD_DIM1 = 1;
     static constexpr uint32_t COORD_DIM2 = 2;
+    static constexpr uint32_t ND2NZ_SRC_D_LIMIT = 65535U;
 
     static_assert(std::is_same_v<LayoutC, layout::RowMajor>, "LayoutC only support RowMajor yet!");
 
@@ -130,10 +131,19 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         if (singleGroupHeads == 1U) {
             LayoutA denseSrc(rowNum, embed, static_cast<int64_t>(qTokenStride));
             copyGmToL1A(l1Q, gA, layoutAInL1, denseSrc);
-        } else {
+        } else if (static_cast<uint64_t>(qHeadStride) <= ND2NZ_SRC_D_LIMIT && qTokenStride <= ND2NZ_SRC_D_LIMIT) {
             LayoutA layoutSingleANd(singleGroupHeads, embed, qHeadStride);
             copyGmToL1A(l1Q, gA, layoutAInL1, layoutSingleANd, tokenNumPerGroup, qTokenStride, tokenNumPerGroup,
                         BLOCK_SIZE, rowNumRound);
+        } else {
+            // stride is uint16_t, so it have to be multiple datacopy....
+            LayoutA denseSrc(tokenNumPerGroup, embed, static_cast<int64_t>(qTokenStride));
+            for (uint32_t h = 0; h < singleGroupHeads; ++h) {
+                auto dstH = l1Q[static_cast<uint32_t>(
+                    layoutAInL1.GetOffset(MakeCoord(static_cast<uint32_t>(h * tokenNumPerGroup), 0U)))];
+                copyGmToL1A(dstH, gA[static_cast<uint64_t>(h) * static_cast<uint64_t>(qHeadStride)], layoutAInL1,
+                            denseSrc);
+            }
         }
         if (lastSegment) {
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID3);
