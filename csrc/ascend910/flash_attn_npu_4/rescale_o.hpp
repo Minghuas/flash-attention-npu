@@ -425,9 +425,7 @@ class BlockEpilogue<EpilogueAtlasA2RescaleOT<LSE_MODE_, float>, OutputType_, Inp
                 }
             }
             uint32_t rowStart = qSBlockIdx * VECTOR_SIZE + rowOffsetCurLoop;
-            uint32_t subBlockStart = (qNThisSubBlock == 0U)
-                                         ? rowStart
-                                         : (rowStart >= qSeqlen ? rowStart - rowStart / qSeqlen * qSeqlen : rowStart);
+            uint32_t subBlockStart = (qNThisSubBlock == 0U) ? rowStart : qSBlockIdx * VECTOR_SIZE + proTokenIdx;
             if (!splitParams.isSplitkv) {
                 if (qNThisSubBlock == 0U) {
                     ClearInvalidOutputRows(0U, rowStart, curRowNum, invalidSuffixStartRow, invalidPrefixEndRow, qSeqlen,
