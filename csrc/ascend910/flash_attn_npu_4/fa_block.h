@@ -51,11 +51,12 @@ namespace Catlass::Gemm {
         static constexpr bool ENABLE_UNIT_FLAG = ENABLE_UNIT_FLAG_;
     };
 
-    template <bool PAGED_CACHE_FLAG_ = false, bool ENABLE_UNIT_FLAG_ = false>
+    template <bool PAGED_CACHE_FLAG_ = false, bool ENABLE_UNIT_FLAG_ = false, bool ND2NZ_SPLIT_HEADS_ = false>
     struct MmadAtlasA2FAIQKT : public Gemm::MmadAtlasA2{
         static constexpr uint32_t STAGES = 2;
         static constexpr bool PAGED_CACHE_FLAG = PAGED_CACHE_FLAG_;
         static constexpr bool ENABLE_UNIT_FLAG = ENABLE_UNIT_FLAG_;
+        static constexpr bool ND2NZ_SPLIT_HEADS = ND2NZ_SPLIT_HEADS_;
 
     };
 
