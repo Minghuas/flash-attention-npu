@@ -82,6 +82,8 @@ struct FAIKernelParams {
     GM_ADDR alibiSlopes;
     GM_ADDR kNew;
     GM_ADDR vNew;
+    GM_ADDR kPreprocessDevice = nullptr; // Buffer for preprocessed K.
+    GM_ADDR vPreprocessDevice = nullptr; // Buffer for preprocessed V.
     int64_t kvSeqlenAllocated;
 
     __aicore__ inline FAIKernelParams() {}

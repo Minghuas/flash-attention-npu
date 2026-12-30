@@ -14,6 +14,7 @@
 #define CATLASS_GEMM_BLOCK_MMAD_QK_HPP_T
 
 #include "catlass/catlass.hpp"
+#include "kv_preprocess.hpp"
 #include "catlass/arch/resource.hpp"
 #include "catlass/coord.hpp"
 #include "catlass/gemm/dispatch_policy.hpp"
@@ -297,7 +298,8 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
                                       AscendC::GlobalTensor<ElementB> gBCache = AscendC::GlobalTensor<ElementB>(),
                                       uint64_t cacheRowBase = 0,
                                       AscendC::GlobalTensor<int32_t> gCacheTable = AscendC::GlobalTensor<int32_t>(),
-                                      uint32_t cachePageSize = 0, uint32_t cacheTableBase = 0, uint32_t qL1Offset = 0)
+                                      uint32_t cachePageSize = 0, uint32_t cacheTableBase = 0, uint32_t qL1Offset = 0,
+                                      uint32_t preprocessKvSeqlen = 0, uint32_t nzTokenStart = 0)
     {
         (void)doCopyback;
         (void)gBCache;
@@ -390,9 +392,14 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
                 nActual = actualShape.n();
                 layoutBInL1 = LayoutBInL1::template MakeLayout<ElementB>(kActual, nActual);
 
-                auto layoutBTile = layoutB.GetTileLayout(MakeCoord(kActual, nActual));
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1KPingPongFlag);
-                copyGmToL1B(l1BTensor[l1KPingPongFlag], gB[gBOffset], layoutBInL1, layoutBTile);
+                if (preprocessKvSeqlen != 0) {
+                    KVPreprocess::LoadNZTile(l1BTensor[l1KPingPongFlag], gB, strideKV, preprocessKvSeqlen,
+                                             nzTokenStart + nL1Idx * l1NDynamic, nActual);
+                } else {
+                    auto layoutBTile = layoutB.GetTileLayout(MakeCoord(kActual, nActual));
+                    copyGmToL1B(l1BTensor[l1KPingPongFlag], gB[gBOffset], layoutBInL1, layoutBTile);
+                }
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1KPingPongFlag);
                 writebackK(gB, gBOffset, nL1Idx, nActual, kActual, strideKV);
             }

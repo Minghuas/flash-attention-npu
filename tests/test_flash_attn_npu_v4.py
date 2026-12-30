@@ -8,6 +8,7 @@ import torch_npu
 import pytest
 from tests.common.attention_ref import cached_autograd_grads, ref_flash_attention_pair
 from tests.common.compare import assert_fa_close
+from tests.common.kv_preprocess import check_kv_preprocess_allocation
 from tests.common.test_utils import (
     CrossPrefix950Mixin,
     gather_paged_kv_batch,
@@ -498,6 +499,10 @@ test_cases = [
     (torch.float16, 7, 5, 1, 2, 8192, 128, 0, 128, False, "BSND", False, -1, -1, 0, 0.0, False),
     (torch.float16, 8, 5, 1, 2, 8192, 128, 0, 128, False, "BSND", False, -1, -1, 0, 0.0, False),
     (torch.bfloat16, 6, 5, 1, 3, 4096, 128, 0, 128, False, "BSND", False, -1, -1, 0, 0.0, False),
+    # KV preprocessing: packed sequences with unaligned boundaries and partial KV tiles.
+    (torch.float16, 2, 8, 1, 545, 601, 72, 0, 128, True, "TND", True, -1, -1, 0, 0.0, True),
+    (torch.bfloat16, 2, 8, 1, 288, 321, 64, 0, 128, False, "TND", True, -1, -1, 0, 0.0, False),
+    (torch.float16, 2, 4, 1, 544, 641, 192, 0, 128, False, "TND", True, -1, -1, 0, 0.0, True),
 ]
 
 
@@ -525,6 +530,7 @@ def test_fa_kvcache_ops(
     softcap,
     add_unused_qkv,
     *,
+    use_kv_cache=False,
     seqused_k_as_int=False,
     disable_scheduler_metadata=False,
 ):
@@ -541,7 +547,12 @@ def test_fa_kvcache_ops(
     if is_varied and layout != "TND":
         pytest.skip("is_varied requires TND (varlen-q) layout")
     block_size = 128
-    if add_unused_qkv:
+    if use_kv_cache:
+        used_q_lengths = list(q_seqlen)
+        q_seqlen = max(used_q_lengths)
+        q_sequences = [q_seqlen] * batch_size if add_unused_qkv else used_q_lengths
+        kv_sequences = used_k_lengths = [kv_seqlen] * batch_size
+    elif add_unused_qkv:
         q_sequences, kv_sequences, used_q_lengths, used_k_lengths = make_varlen_seqlens_with_unused(
             batch_size, q_seqlen, kv_seqlen, is_causal
         )
@@ -636,7 +647,7 @@ def test_fa_kvcache_ops(
             pre_seq_sum += q_sequences[i]
             new_q_seqlen_list_cpu.append(pre_seq_sum)
         new_q_seqlen_list = torch.tensor(new_q_seqlen_list_cpu, dtype=torch.int32).npu()
-        if cache_mode == 0:
+        if cache_mode == 0 and not use_kv_cache:
             new_kv_seqlen_list_cpu = [0]
             pre_seq_sum = 0
             for i in range(batch_size):
@@ -644,7 +655,7 @@ def test_fa_kvcache_ops(
                 new_kv_seqlen_list_cpu.append(pre_seq_sum)
             new_kv_seqlen_list = torch.tensor(new_kv_seqlen_list_cpu, dtype=torch.int32).npu()
     no_swa = window_size_left == -1 and window_size_right == -1
-    dense_varlen = layout == "TND" and cache_mode == 0
+    dense_varlen = layout == "TND" and cache_mode == 0 and not use_kv_cache
     bwd_supported = (
         dense_varlen and num_splits <= 1 and (not is_950 or (no_swa and head_size <= 256))
     )
@@ -656,10 +667,14 @@ def test_fa_kvcache_ops(
         cache_seqlens_for_api = torch.tensor(used_k_lengths, dtype=torch.int32).npu()
     if seqused_k_as_int:
         cache_seqlens_for_api = kv_seqlen
+    # Keep the packed reference and expose the same storage as a dense KV cache.
+    dense_cache = use_kv_cache and cache_mode == 0
     out_out, softmax_lse, *rest = flash_attn_varlen_func(
         query,
-        key_cache,
-        value_cache,
+        key_cache.view(batch_size, kv_seqlen, kv_heads, head_size) if dense_cache else key_cache,
+        value_cache.view(batch_size, kv_seqlen, kv_heads, head_size)
+        if dense_cache
+        else value_cache,
         qv=None,
         cu_seqlens_q=new_q_seqlen_list,
         cu_seqlens_k=cu_seqlens_k_for_api,
@@ -883,6 +898,12 @@ flash_attn_func_cases = [
     (torch.bfloat16, 2, 6, 1, 128, 128, 128, False, (-1, -1), 2.0),
     (torch.bfloat16, 1, 8, 2, 256, 512, 128, True, (-1, -1), 30.0),
     (torch.bfloat16, 2, 4, 4, 192, 192, 64, False, (-1, -1), 2.0),
+    # KV preprocessing: padded and aligned head dimensions, full and partial KV tiles.
+    (torch.bfloat16, 2, 8, 1, 256, 513, 72, False, (-1, -1), 0.0),
+    (torch.float16, 1, 8, 2, 512, 512, 128, False, (-1, -1), 0.0),
+    (torch.bfloat16, 1, 5, 1, 640, 1025, 64, True, (-1, -1), 0.0),
+    (torch.float16, 2, 8, 1, 384, 511, 88, True, (-1, -1), 0.0),
+    (torch.bfloat16, 1, 8, 2, 513, 575, 192, False, (-1, -1), 0.0),
 ]
 
 
@@ -1459,6 +1480,50 @@ def test_fa_kvcache_ops_with_hd_le_256(
         num_splits,
         softcap=softcap,
         add_unused_qkv=False,
+    )
+
+
+@pytest.mark.golden_api("flash_attn_varlen_func")
+@pytest.mark.parametrize(
+    "data_type,batch_size,num_heads,kv_heads,q_seqlen,kv_seqlen,head_size,cache_mode,is_causal,add_unused_qkv",
+    [
+        (torch.bfloat16, 2, 3, 1, (1025, 1280), 3072, 72, 1, True, False),
+        (torch.float16, 2, 2, 1, (1024, 1153), 2560, 88, 0, False, True),
+    ],
+)
+def test_fa_tnd_kv_cache(
+    data_type,
+    batch_size,
+    num_heads,
+    kv_heads,
+    q_seqlen,
+    kv_seqlen,
+    head_size,
+    cache_mode,
+    is_causal,
+    add_unused_qkv,
+):
+    # Exercise TND queries with dense and paged KV caches using host tiling.
+    test_fa_kvcache_ops(
+        data_type,
+        batch_size,
+        num_heads,
+        kv_heads,
+        q_seqlen,
+        kv_seqlen,
+        head_size,
+        cache_mode,
+        block_size=128,
+        is_causal=is_causal,
+        layout="TND",
+        is_varied=True,
+        window_size_left=-1,
+        window_size_right=-1,
+        num_splits=1,
+        softcap=0.0,
+        add_unused_qkv=add_unused_qkv,
+        use_kv_cache=True,
+        disable_scheduler_metadata=True,
     )
 
 
@@ -2406,3 +2471,7 @@ class TestCrossPrefix950(CrossPrefix950Mixin):
     dense = staticmethod(flash_attn_func)
     varlen = staticmethod(flash_attn_varlen_func)
     fusion = staticmethod(torch_npu.npu_fusion_attention)
+
+
+def test_kv_preprocess_allocation():
+    check_kv_preprocess_allocation("flash_attn_npu_4")

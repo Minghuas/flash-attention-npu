@@ -36,7 +36,7 @@ struct FwdLaunchArgs {
     aclrtStream aclStream;
     uint64_t fftsAddr;
     KernelCommon::FaiKenel::inputLayout layout; // TND / BSND / BNSD (same for Q, K, V)
-    int64_t kv_seqlen_allocated;                // BNSD only: per-head KV plane length; 0 otherwise
+    int64_t kv_seqlen_allocated;                // BNSD head pitch or dense KV preprocessing batch pitch in tokens
     bool is_bf16;
     bool paged_KV;
     bool is_causal;
@@ -60,6 +60,8 @@ struct FwdLaunchArgs {
     uint8_t* sequsedKVDevice;
     uint8_t* sinkDevice; // nullptr disables learnable_sink
     uint8_t* qvDevice;
+    uint8_t* kPreprocessDevice; // Preprocessing writes padded K in NZ layout for attention to read.
+    uint8_t* vPreprocessDevice; // Preprocessing writes padded V in NZ layout for attention to read.
 };
 
 // Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs

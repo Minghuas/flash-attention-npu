@@ -32,6 +32,7 @@
 #endif
 #include "catlass/catlass.hpp"
 #include "kernel_common.hpp"
+#include "kv_preprocess.hpp"
 #include "tiling/platform/platform_ascendc.h"
 
 // mha_fwd_kvcache.cpp / fag_kernel.cpp used to carry these using-directives
@@ -176,6 +177,7 @@ std::vector<at::Tensor> mha_fwd(
     auto hostStart = std::chrono::steady_clock::now();
 
     TORCH_CHECK(layout >= 0 && layout <= 2, "layout must be 0 (TND), 1 (BSND) or 2 (BNSD); got ", layout);
+    const bool is_tnd = (layout == 0);
     const bool is_bnsd = (layout == 2);
 
     if (is_bnsd) {
@@ -259,10 +261,6 @@ std::vector<at::Tensor> mha_fwd(
                 "] (0 = auto; upper bound = number of AI cores). ");
     TORCH_CHECK(!pack_gqa_.has_value() || !pack_gqa_.value(), "NPU FlashAttention does not support pack_gqa");
 
-    if (is_varlen_kv) {
-        cu_seqlens_k = cu_seqlens_k_.value();
-        TORCH_CHECK(!paged_KV, "If cu_seqlens_k is passed in, then paged table is not supported");
-    }
     if (rotary_cos_.has_value()) {
         rotary_cos = rotary_cos_.value();
     }
@@ -471,7 +469,11 @@ std::vector<at::Tensor> mha_fwd(
         return {out, softmaxlse};
     }
 
-    if (scheduler_metadata_.has_value()) {
+    const bool use_explicit_metadata = scheduler_metadata_.has_value();
+    int64_t totalTndQ = 0;
+    int64_t maxQSeqlenCalc = 0;
+    int64_t maxKVSeqlenCalc = 0;
+    if (use_explicit_metadata) {
         auto schedMd = scheduler_metadata_.value();
         TORCH_CHECK(schedMd.dtype() == at::kByte, "scheduler_metadata must be a byte tensor");
         TORCH_CHECK(schedMd.is_contiguous(), "scheduler_metadata must be contiguous");
@@ -568,7 +570,8 @@ std::vector<at::Tensor> mha_fwd(
         tiling_cpu_ptr->set_embeddingSizeV(static_cast<uint32_t>(head_size_v));
         tiling_cpu_ptr->set_numBlocks(static_cast<uint32_t>(num_blocks));
         tiling_cpu_ptr->set_blockSize(static_cast<uint32_t>(page_block_size));
-        tiling_cpu_ptr->set_maxNumBlocksPerBatch(static_cast<uint32_t>(max_num_blocks_per_seq));
+        // The kernel uses this field as the page table row stride. Capacity still uses size(1).
+        tiling_cpu_ptr->set_maxNumBlocksPerBatch(paged_KV ? static_cast<uint32_t>(block_table.stride(0)) : 0U);
         tiling_cpu_ptr->set_maxQSeqlen(seqlen_q);
         // Append-KV: total S per batch = old (cached) + new.
         int32_t max_kv_seqlen = 0;
@@ -637,14 +640,13 @@ std::vector<at::Tensor> mha_fwd(
         }
         tiling_cpu_ptr->set_totalTaskNum(totalTaskNum);
 
-        int64_t maxQSeqlenCalc = 0;
         int64_t minQSeqlenCalc = std::numeric_limits<int64_t>::max();
-        int64_t maxKVSeqlenCalc = 0;
         for (int32_t batchIdx = 0; batchIdx < batch_size; batchIdx++) {
             int64_t qSeqlenVal = seqlen_q;
             int64_t kvSeqlenVal = *(seqlens_k_cpu + batchIdx) + (appendKV ? kvNewSeqlen : 0);
             if (seqlens_q_cpu != nullptr) {
                 qSeqlenVal = *(seqlens_q_cpu + batchIdx);
+                totalTndQ += qSeqlenVal;
             }
             maxQSeqlenCalc = std::max(maxQSeqlenCalc, qSeqlenVal);
             minQSeqlenCalc = std::min(minQSeqlenCalc, qSeqlenVal);
@@ -769,6 +771,22 @@ std::vector<at::Tensor> mha_fwd(
     auto kvSeqDevice = static_cast<uint8_t*>(seqlenk_gpu_tensor.data_ptr());
     auto workspaceDevice = static_cast<uint8_t*>(workspace_tensor.data_ptr());
     auto softmaxLseDevice = static_cast<uint8_t*>(softmaxlse.data_ptr());
+
+    // Allocate optional KV buffers after tiling and workspace allocation.
+    at::Tensor kBuffer, vBuffer;
+    const bool canPreprocess = !is_bnsd && !is_mla && !is_local && !has_softcap && !appendKV && num_splits <= 1;
+    const bool denseBsnd = !paged_KV && !seqused_k_ && !is_varlen_q && !is_varlen_kv;
+    const bool packedTnd = is_tnd && is_varlen_q && is_varlen_kv;
+    if (canPreprocess && (denseBsnd || packedTnd)) {
+        const int64_t kvSeqlen = packedTnd ? max_seqlen_k_.value_or(0) : k.size(1);
+        KVPreprocess::AllocateBuffers(q, k, v, batch_size, kvSeqlen, seqlen_q, num_heads, is_causal, &kBuffer,
+                                      &vBuffer);
+    } else if (canPreprocess && !use_explicit_metadata && !is_varlen_kv && seqused_k_ && !kv_batch_idx_ &&
+               !flashDecodeFlag && maxKVSeqlenCalc >= 2048) {
+        KVPreprocess::AllocateBuffers({}, k, v, batch_size, maxKVSeqlenCalc, maxQSeqlenCalc, num_heads, is_causal,
+                                      &kBuffer, &vBuffer, totalTndQ);
+    }
+
     // Forward kernel launches live in fwd_dispatch_<dtype>_<layout>.cpp. The layout
     // template argument is selected from the host `layout` code; dtype and
     // paged/causal are resolved in dispatch; FD is selected on device.
@@ -779,13 +797,13 @@ std::vector<at::Tensor> mha_fwd(
     fwd_args.aclStream = aclStream;
     fwd_args.fftsAddr = fftsAddr;
     fwd_args.is_bf16 = is_bf16;
-    fwd_args.paged_KV = paged_KV;
+    fwd_args.paged_KV = paged_KV && !kBuffer.defined();
     fwd_args.is_causal = is_causal;
     fwd_args.is_local = is_local;
     fwd_args.has_softcap = has_softcap;
     // Host layout codes (0 = TND, 1 = BSND, 2 = BNSD) map onto the kernel enum.
-    fwd_args.layout = (layout == 0) ? FaiKenel::inputLayout::TND
-                                    : (is_bnsd ? FaiKenel::inputLayout::BNSD : FaiKenel::inputLayout::BSND);
+    fwd_args.layout =
+        is_tnd ? FaiKenel::inputLayout::TND : (is_bnsd ? FaiKenel::inputLayout::BNSD : FaiKenel::inputLayout::BSND);
     fwd_args.kv_seqlen_allocated = kv_seqlen_allocated;
     fwd_args.sequsedQDevice = seqused_q_.has_value() ? static_cast<uint8_t*>(seqused_q_.value().data_ptr()) : nullptr;
     fwd_args.sequsedKVDevice = seqused_k_.has_value() ? static_cast<uint8_t*>(seqused_k_.value().data_ptr()) : nullptr;
@@ -793,10 +811,10 @@ std::vector<at::Tensor> mha_fwd(
     fwd_args.qDevice = qDevice;
     fwd_args.kDevice = kDevice;
     fwd_args.vDevice = vDevice;
+    fwd_args.blockTableDevice = blockTableDevice;
     fwd_args.kNewDevice = appendKV ? static_cast<uint8_t*>(k_new_.value().data_ptr()) : nullptr;
     fwd_args.vNewDevice = appendKV ? static_cast<uint8_t*>(v_new_.value().data_ptr()) : nullptr;
     fwd_args.maskDevice = maskDevice;
-    fwd_args.blockTableDevice = blockTableDevice;
     fwd_args.oDevice = oDevice;
     fwd_args.softmaxLseDevice = softmaxLseDevice;
     fwd_args.qSeqDevice = qSeqDevice;
@@ -814,6 +832,9 @@ std::vector<at::Tensor> mha_fwd(
         paged_KV ? static_cast<uint64_t>(v.stride(2)) : 0U,
         is_varlen_q ? static_cast<uint64_t>(q.size(0)) : 0U,
     };
+    fwd_args.kPreprocessDevice = kBuffer.defined() ? static_cast<uint8_t*>(kBuffer.data_ptr()) : nullptr;
+    fwd_args.vPreprocessDevice = vBuffer.defined() ? static_cast<uint8_t*>(vBuffer.data_ptr()) : nullptr;
+
     fa_profile::RunAiCore(
         "ascendc_fa_infer", fwd_args.aclStream, fwd_args.launchBlockDim,
         {"910/FA3/FAInfer",

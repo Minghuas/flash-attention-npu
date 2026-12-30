@@ -91,6 +91,8 @@ struct FAIKernelParams {
     // MLA absorbed decode only: the latent (nope) query. nullptr selects the
     // regular non-MLA QK head dim.
     GM_ADDR qv;
+    GM_ADDR kPreprocessDevice = nullptr; // Buffer for preprocessed K.
+    GM_ADDR vPreprocessDevice = nullptr; // Buffer for preprocessed V.
 
     __aicore__ inline FAIKernelParams() {}
 

@@ -32,6 +32,7 @@ from flash_attn_npu.flash_attn_npu_interface import (
     _flash_attn_varlen_backward,
 )
 from tests.common.compare import assert_fa_close
+from tests.common.kv_preprocess import check_kv_preprocess_allocation
 from tests.common.test_utils import (
     gather_paged_kv,
     gather_paged_kv_batch,
@@ -223,6 +224,12 @@ test_cases = [
     # new_kv=True dtype symmetry at 127/129 and 511/513 cache-update boundaries.
     (torch.float16, 3, 10, 2, 127, 513, 64, 1, 128, False, -1, -1, 0.0, False, True),
     (torch.bfloat16, 5, 24, 4, 129, 511, 256, 0, 128, True, -1, -1, 0.0, False, True),
+    # KV preprocessing: dense and paged caches with uniform KV lengths.
+    (torch.float16, 1, 2, 1, 1024, 2048, 64, 0, 128, False, -1, -1, 0.0, False, False),
+    (torch.bfloat16, 2, 2, 1, 1280, 3072, 72, 1, 128, True, -1, -1, 0.0, False, False),
+    (torch.bfloat16, 1, 4, 2, 1153, 3584, 128, 1, 128, False, -1, -1, 0.0, False, False),
+    (torch.float16, 1, 2, 1, 1537, 4096, 88, 0, 128, True, -1, -1, 0.0, False, False),
+    (torch.float16, 3, 1, 1, 2048, 2560, 64, 1, 128, False, -1, -1, 0.0, False, False),
 ]
 
 
@@ -721,6 +728,12 @@ func_cases = [
     # 8K KV migration for ordinary MQA/GQA forward/backward.
     (torch.float16, 3, 5, 1, 15, 8192, 151, False, False, -1, -1, 0.0, 0.0, False),
     (torch.bfloat16, 4, 10, 1, 65, 8192, 201, True, True, -1, -1, 0.0, 0.0, False),
+    # KV preprocessing: padded and aligned head dimensions, full and partial KV tiles.
+    (torch.bfloat16, 2, 8, 1, 256, 513, 72, True, False, -1, -1, 0.0, 0.0, False),
+    (torch.float16, 1, 8, 2, 512, 512, 128, True, False, -1, -1, 0.0, 0.0, False),
+    (torch.bfloat16, 1, 5, 1, 640, 1025, 64, True, True, -1, -1, 0.0, 0.0, False),
+    (torch.float16, 2, 8, 1, 384, 511, 88, True, True, -1, -1, 0.0, 0.0, False),
+    (torch.bfloat16, 1, 8, 2, 513, 575, 192, True, False, -1, -1, 0.0, 0.0, False),
 ]
 
 
@@ -1229,6 +1242,12 @@ varlen_cases = [
     # 8K KV migration for packed MQA/GQA.
     (torch.float16, 3, 5, 1, 15, 8192, 151, False, -1, -1, 0.0, 0, 128, 0.0, False),
     (torch.bfloat16, 4, 10, 1, 65, 8192, 201, True, -1, -1, 0.0, 1, 128, 0.0, False),
+    # KV preprocessing: packed sequences with unaligned boundaries and partial KV tiles.
+    (torch.float16, 2, 8, 1, (256, 257), (1023, 257), 72, False, -1, -1, 0.0, 0, 128, 0.0, False),
+    (torch.bfloat16, 2, 8, 1, 288, 321, 64, False, -1, -1, 0.0, 0, 128, 0.0, False),
+    (torch.float16, 1, 8, 2, 544, 577, 128, False, -1, -1, 0.0, 0, 128, 0.0, False),
+    (torch.bfloat16, 2, 8, 1, 416, 703, 88, True, -1, -1, 0.0, 0, 128, 0.0, False),
+    (torch.float16, 2, 4, 1, 544, 641, 192, False, -1, -1, 0.0, 0, 128, 0.0, False),
 ]
 
 
@@ -2572,3 +2591,7 @@ def test_varlen_autograd_skips_unused_softmax_d(monkeypatch):
     grads = torch.autograd.grad(out, (q, k, v), torch.randn_like(out))
     assert requests == [False]
     assert all(torch.isfinite(grad).all().item() for grad in grads)
+
+
+def test_kv_preprocess_allocation():
+    check_kv_preprocess_allocation("flash_attn_npu")

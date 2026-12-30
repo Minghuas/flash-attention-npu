@@ -32,6 +32,7 @@
 #endif
 #include "catlass/catlass.hpp"
 #include "kernel_common.hpp"
+#include "kv_preprocess.hpp"
 #include "tiling/platform/platform_ascendc.h"
 
 // mha_fwd_kvcache.cpp used to carry these using-directives
@@ -206,10 +207,6 @@ std::vector<at::Tensor> mha_fwd(
         TORCH_CHECK(!is_varlen_kv, "layout 2 (BNSD) does not support cu_seqlens_k");
     }
 
-    if (is_varlen_kv) {
-        cu_seqlens_k = cu_seqlens_k_.value();
-        TORCH_CHECK(!paged_KV, "If cu_seqlens_k is passed in, then paged table is not supported");
-    }
     if (paged_KV) {
         block_table = page_table_.value();
     }
@@ -372,6 +369,9 @@ std::vector<at::Tensor> mha_fwd(
     at::Tensor seqlens_q_cpu_tensor;
     at::Tensor seqlens_k_cpu_tensor;
     const int32_t* seqlens_k_cpu = nullptr;
+    int64_t totalTndQ = 0;
+    int64_t maxQSeqlenCalc = 0;
+    int64_t maxKVSeqlenCalc = 0;
     int64_t max_kv_seqlen = 0;
 
     if (!use_explicit_metadata) {
@@ -399,7 +399,7 @@ std::vector<at::Tensor> mha_fwd(
     }
 
     // BNSD allocates a fixed per-head KV plane of length k.size(2); the used KV
-    // length may not exceed it. Other layouts pack KV densely (no over-allocation).
+    // length may not exceed it. Dense preprocessing binds its source stride after allocation.
     const int64_t kv_seqlen_allocated = is_bnsd_layout ? static_cast<int64_t>(k.size(2)) : 0;
     if (is_bnsd_layout) {
         TORCH_CHECK(max_kv_seqlen <= kv_seqlen_allocated,
@@ -451,6 +451,11 @@ std::vector<at::Tensor> mha_fwd(
         runtime_gpu_tensor = runtime_cpu_tensor.to(at::Device(at::kPrivateUse1));
     }
     runtimeDevice = static_cast<uint8_t*>(runtime_gpu_tensor.data_ptr());
+
+    if (is_causal || is_local) {
+        mask_gpu_tensor = MakeDeviceTriuMask();
+        maskDevice = static_cast<uint8_t*>(mask_gpu_tensor.data_ptr());
+    }
 
     if (use_explicit_metadata) {
         auto schedMd = scheduler_metadata_.value();
@@ -584,14 +589,13 @@ std::vector<at::Tensor> mha_fwd(
         }
         tiling_cpu_ptr->set_totalTaskNum(totalTaskNum);
 
-        int64_t maxQSeqlenCalc = 0;
         int64_t minQSeqlenCalc = std::numeric_limits<int64_t>::max();
-        int64_t maxKVSeqlenCalc = 0;
         for (int32_t batchIdx = 0; batchIdx < batch_size; batchIdx++) {
             int64_t qSeqlenVal = seqlen_q;
             int64_t kvSeqlenVal = *(seqlens_k_cpu + batchIdx);
             if (seqlens_q_cpu != nullptr) {
                 qSeqlenVal = *(seqlens_q_cpu + batchIdx);
+                totalTndQ += qSeqlenVal;
             }
             maxQSeqlenCalc = std::max(maxQSeqlenCalc, qSeqlenVal);
             minQSeqlenCalc = std::min(minQSeqlenCalc, qSeqlenVal);
@@ -677,11 +681,6 @@ std::vector<at::Tensor> mha_fwd(
         tilingDevice = static_cast<uint8_t*>(tiling_gpu_tensor.data_ptr());
     }
 
-    if (is_causal || is_local) {
-        mask_gpu_tensor = MakeDeviceTriuMask();
-        maskDevice = static_cast<uint8_t*>(mask_gpu_tensor.data_ptr());
-    }
-
     at::Tensor seqlenk_gpu_tensor;
     at::Tensor seqlenq_gpu_tensor;
     if (is_varlen_q) {
@@ -720,6 +719,29 @@ std::vector<at::Tensor> mha_fwd(
     auto kvSeqDevice = static_cast<uint8_t*>(seqlenk_gpu_tensor.data_ptr());
     auto workspaceDevice = static_cast<uint8_t*>(workspace_tensor.data_ptr());
     auto softmaxLseDevice = static_cast<uint8_t*>(softmaxlse.data_ptr());
+
+    // Allocate optional KV buffers after tiling and workspace allocation.
+    at::Tensor kBuffer, vBuffer;
+    const bool canPreprocess = !is_bnsd_layout && !is_mla && !is_local && !has_softcap && !flashDecodeFlag &&
+                               !learnable_sink_ && num_splits <= 1;
+    const bool denseBsnd =
+        !use_explicit_metadata && !paged_KV && !seqused_k_ && !seqused_q_ && !is_varlen_q && !is_varlen_kv;
+    const bool packedTnd = is_tnd_layout && is_varlen_q && is_varlen_kv;
+    if (canPreprocess && (denseBsnd || packedTnd)) {
+        const int64_t kvSeqlen = packedTnd ? max_seqlen_k_.value_or(0) : k.size(1);
+        KVPreprocess::AllocateBuffers(q, k, v, batch_size, kvSeqlen, seqlen_q, num_heads, is_causal, &kBuffer,
+                                      &vBuffer);
+        // Use all cores when dense BSND preprocessing has enough data per core.
+        constexpr size_t minPreprocessBytesPerCore = 64U << 10;
+        if (denseBsnd && launchBlockDim < blockDim && kBuffer.defined() &&
+            (kBuffer.nbytes() + vBuffer.nbytes()) >= blockDim * minPreprocessBytesPerCore) {
+            launchBlockDim = blockDim;
+        }
+    } else if (canPreprocess && !use_explicit_metadata && !is_varlen_kv && seqused_k_ && maxKVSeqlenCalc >= 2048) {
+        KVPreprocess::AllocateBuffers({}, k, v, batch_size, maxKVSeqlenCalc, maxQSeqlenCalc, num_heads, is_causal,
+                                      &kBuffer, &vBuffer, totalTndQ);
+    }
+
     // Forward kernel launches live in fwd_dispatch_<dtype>_<layout>.cpp. The
     // Q/K/V input layout is selected at runtime by `layout` (0=TND, 1=BSND,
     // 2=BNSD); dtype and paged/causal are resolved inside the dispatch.
@@ -729,14 +751,14 @@ std::vector<at::Tensor> mha_fwd(
     fwd_args.aclStream = aclStream;
     fwd_args.fftsAddr = fftsAddr;
     fwd_args.is_bf16 = is_bf16;
-    fwd_args.paged_KV = paged_KV;
+    fwd_args.paged_KV = paged_KV && !kBuffer.defined();
     fwd_args.is_causal = is_causal;
     fwd_args.is_local = is_local;
     fwd_args.flashDecodeFlag = flashDecodeFlag;
     fwd_args.has_softcap = has_softcap;
     fwd_args.layout = is_bnsd_layout ? FaiKenel::inputLayout::BNSD
                                      : (is_tnd_layout ? FaiKenel::inputLayout::TND : FaiKenel::inputLayout::BSND);
-    fwd_args.kv_seqlen_allocated = kv_seqlen_allocated;
+    fwd_args.kv_seqlen_allocated = kBuffer.defined() && !paged_KV && k.dim() == 4 ? k.size(1) : kv_seqlen_allocated;
     fwd_args.sequsedQDevice = seqused_q_.has_value() ? static_cast<uint8_t*>(seqused_q_.value().data_ptr()) : nullptr;
     fwd_args.sequsedKVDevice = seqused_k_.has_value() ? static_cast<uint8_t*>(seqused_k_.value().data_ptr()) : nullptr;
     fwd_args.sinkDevice = sinkDevice;
@@ -745,8 +767,8 @@ std::vector<at::Tensor> mha_fwd(
     fwd_args.qDevice = qDevice;
     fwd_args.kDevice = kDevice;
     fwd_args.vDevice = vDevice;
-    fwd_args.maskDevice = maskDevice;
     fwd_args.blockTableDevice = blockTableDevice;
+    fwd_args.maskDevice = maskDevice;
     fwd_args.blockTableStride = paged_KV ? static_cast<uint64_t>(block_table.stride(0)) : 0;
     fwd_args.oDevice = oDevice;
     fwd_args.softmaxLseDevice = softmaxLseDevice;
@@ -755,6 +777,9 @@ std::vector<at::Tensor> mha_fwd(
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tilingDevice = tilingDevice;
     fwd_args.runtimeDevice = runtimeDevice;
+    fwd_args.kPreprocessDevice = kBuffer.defined() ? static_cast<uint8_t*>(kBuffer.data_ptr()) : nullptr;
+    fwd_args.vPreprocessDevice = vBuffer.defined() ? static_cast<uint8_t*>(vBuffer.data_ptr()) : nullptr;
+
     // Launch the forward kernel through RunOpApiV2, matching the v3 path. The
     // scheduler-metadata task (GetSchedulerMetadataImpl) is also enqueued via
     // RunOpApiV2, so both run through the same ordered task queue: the metadata

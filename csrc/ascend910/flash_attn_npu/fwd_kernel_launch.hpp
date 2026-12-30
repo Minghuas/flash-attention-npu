@@ -35,7 +35,7 @@
                            SOFTCAP, RETURN_SOFTMAX, DROPOUT, HasAlibi><<<a.blockDim, nullptr, a.aclStream>>>(          \
             a.fftsAddr, a.qDevice, a.kDevice, a.vDevice, a.maskDevice, a.blockTableDevice, a.oDevice,                  \
             a.softmaxLseDevice, a.qSeqDevice, a.kvSeqDevice, a.workspaceDevice, a.tilingDevice, a.alibiSlopesDevice,   \
-            a.kNewDevice, a.vNewDevice, a.kv_seqlen_allocated);                                                        \
+            a.kNewDevice, a.vNewDevice, a.kv_seqlen_allocated, a.kPreprocessDevice, a.vPreprocessDevice);              \
     });
 
 // BOOL_SWITCH-style helper (idea from static_switch.h in flash-attention): each

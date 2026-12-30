@@ -24,6 +24,7 @@
 #endif
 #include "catlass/catlass.hpp"
 #include "kernel_common.hpp"
+#include "kv_preprocess.hpp"
 // common_header.h defines TILING_PARA_NUM and the varlen-bwd tiling constants
 // used below; formerly pulled in transitively by mha_varlen_bwd.cpp.
 #include "fag_common/common_header.h"
@@ -476,6 +477,7 @@ std::vector<at::Tensor> mha_fwd_kvcache(
     at::Tensor softmaxlse =
         at::empty({batch_size, num_heads, seqlen_q}, at::device(at::kPrivateUse1).dtype(at::kFloat));
     AlibiSlopes alibi = set_params_alibi(alibi_slopes_, batch_size, num_heads);
+    int32_t max_kv_seqlen = 0;
 
     if (scheduler_metadata_.has_value()) {
         auto schedMd = scheduler_metadata_.value();
@@ -537,7 +539,8 @@ std::vector<at::Tensor> mha_fwd_kvcache(
         tiling_cpu_ptr->set_embeddingSizeV(static_cast<uint32_t>(head_size_og));
         tiling_cpu_ptr->set_numBlocks(static_cast<uint32_t>(num_blocks));
         tiling_cpu_ptr->set_blockSize(static_cast<uint32_t>(page_block_size));
-        tiling_cpu_ptr->set_maxNumBlocksPerBatch(static_cast<uint32_t>(max_num_blocks_per_seq));
+        // The kernel uses this field as the page table row stride. Capacity still uses size(1).
+        tiling_cpu_ptr->set_maxNumBlocksPerBatch(paged_KV ? static_cast<uint32_t>(block_table.stride(0)) : 0U);
         if (has_softcap) {
             tiling_cpu_ptr->set_scaleValue(2.0f * softmax_scale / softcap);
         } else {
@@ -548,7 +551,6 @@ std::vector<at::Tensor> mha_fwd_kvcache(
         tiling_cpu_ptr->set_alibiSlopesBatchStride(alibi.batchStride);
         tiling_cpu_ptr->set_maxQSeqlen(seqlen_q);
         // Append-KV: total S per batch = old (cached) + new.
-        int32_t max_kv_seqlen = 0;
         for (int32_t i = 0; i < batch_size; i++) {
             int32_t kvSeqlenOld = seqlens_k_cpu[i];
             max_kv_seqlen = std::max(max_kv_seqlen, kvSeqlenOld + static_cast<int32_t>(kvNewSeqlen));
@@ -695,6 +697,14 @@ std::vector<at::Tensor> mha_fwd_kvcache(
     auto kvSeqDevice = static_cast<uint8_t*>(seqlens_k.data_ptr());
     auto workspaceDevice = static_cast<uint8_t*>(workspace_tensor.data_ptr());
     auto softmaxLseDevice = static_cast<uint8_t*>(softmaxlse.data_ptr());
+
+    at::Tensor kBuffer, vBuffer;
+    if (!scheduler_metadata_ && !is_bnsd && !appendKV && !is_local && !has_softcap && !alibi_slopes_ &&
+        !cache_batch_idx_ && !flashDecodeFlag && num_splits <= 1 && max_kv_seqlen >= 2048) {
+        KVPreprocess::AllocateBuffers({}, kcache, vcache, batch_size, max_kv_seqlen, seqlen_q, num_heads, is_causal,
+                                      &kBuffer, &vBuffer);
+    }
+
     // Forward kernel launches live in autogen/fwd_dispatch_<dtype>_<layout>.cpp; the
     // runtime entry picks the layout from fwd_args.layout. Flash-decode is a runtime
     // tiling flag read by the kernel.
@@ -703,7 +713,7 @@ std::vector<at::Tensor> mha_fwd_kvcache(
     fwd_args.aclStream = aclStream;
     fwd_args.fftsAddr = fftsAddr;
     fwd_args.is_bf16 = is_bf16;
-    fwd_args.paged_KV = paged_KV;
+    fwd_args.paged_KV = paged_KV && !kBuffer.defined();
     fwd_args.is_causal = is_causal;
     fwd_args.is_local = is_local;
     fwd_args.flashDecodeFlag = flashDecodeFlag;
@@ -724,6 +734,9 @@ std::vector<at::Tensor> mha_fwd_kvcache(
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tilingDevice = tilingDevice;
     fwd_args.alibiSlopesDevice = alibi.ptr;
+    fwd_args.kPreprocessDevice = kBuffer.defined() ? static_cast<uint8_t*>(kBuffer.data_ptr()) : nullptr;
+    fwd_args.vPreprocessDevice = vBuffer.defined() ? static_cast<uint8_t*>(vBuffer.data_ptr()) : nullptr;
+
     fa_profile::RunAiCore("ascendc_fa_infer", fwd_args.aclStream, fwd_args.blockDim,
                           {"910/FA2/fwd_kvcache",
                            FA_DFX_IN({"q", q}, {"k_cache", kcache}, {"v_cache", vcache}, mask_gpu_tensor,
@@ -977,6 +990,12 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
     auto oDevice = static_cast<uint8_t*>(const_cast<void*>(out.data_ptr()));
     uint8_t* blockTableDevice = nullptr; // will not be used in non-kvcahce fwd api
 
+    at::Tensor kBuffer, vBuffer;
+    if (!scheduler_metadata_ && !is_bnsd && !is_local && !has_dropout && !has_softcap && !alibi_slopes_) {
+        KVPreprocess::AllocateBuffers(q, k, v, batch_size, seqlen_k, seqlen_q, num_heads, is_causal, &kBuffer,
+                                      &vBuffer);
+    }
+
     // run kernel
     // Non-paged forward; the layout is carried by fwd_args.layout (BSND or BNSD).
     FwdLaunchArgs fwd_args;
@@ -1007,6 +1026,9 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tilingDevice = tilingDevice;
     fwd_args.alibiSlopesDevice = alibi.ptr;
+    fwd_args.kPreprocessDevice = kBuffer.defined() ? static_cast<uint8_t*>(kBuffer.data_ptr()) : nullptr;
+    fwd_args.vPreprocessDevice = vBuffer.defined() ? static_cast<uint8_t*>(vBuffer.data_ptr()) : nullptr;
+
     fa_profile::RunAiCore("ascendc_fa_infer", fwd_args.aclStream, fwd_args.blockDim,
                           {"910/FA2/fwd",
                            FA_DFX_IN({"q", q}, {"k", k}, {"v", v}, mask_gpu_tensor, {"alibi_slopes", alibi_slopes_},
@@ -1351,13 +1373,19 @@ std::vector<at::Tensor> mha_varlen_fwd(
     auto workspaceDevice = static_cast<uint8_t*>(const_cast<void*>(workspace_tensor.data_ptr()));
     auto softmaxLseDevice = static_cast<uint8_t*>(const_cast<void*>(softmaxlse.data_ptr()));
 
+    at::Tensor kBuffer, vBuffer;
+    if (!paged_KV && !has_dropout && !is_local && !has_softcap && !alibi_slopes_ && !return_softmax) {
+        KVPreprocess::AllocateBuffers(q, k, v, batch_size, max_seqlen_k, max_seqlen_q, num_heads, is_causal, &kBuffer,
+                                      &vBuffer);
+    }
+
     // TND forward (varlen-packed Q/K/V); no flash-decode in the varlen path.
     FwdLaunchArgs fwd_args;
     fwd_args.blockDim = blockDim;
     fwd_args.aclStream = aclStream;
     fwd_args.fftsAddr = fftsAddr;
     fwd_args.is_bf16 = is_bf16;
-    fwd_args.paged_KV = paged_KV;
+    fwd_args.paged_KV = paged_KV && !kBuffer.defined();
     fwd_args.is_causal = is_causal;
     fwd_args.is_local = is_local;
     fwd_args.flashDecodeFlag = false;
@@ -1379,6 +1407,9 @@ std::vector<at::Tensor> mha_varlen_fwd(
     fwd_args.workspaceDevice = workspaceDevice;
     fwd_args.tilingDevice = tilingDevice;
     fwd_args.alibiSlopesDevice = alibi.ptr;
+    fwd_args.kPreprocessDevice = kBuffer.defined() ? static_cast<uint8_t*>(kBuffer.data_ptr()) : nullptr;
+    fwd_args.vPreprocessDevice = vBuffer.defined() ? static_cast<uint8_t*>(vBuffer.data_ptr()) : nullptr;
+
     fa_profile::RunAiCore(
         "ascendc_fa_infer", fwd_args.aclStream, fwd_args.blockDim,
         {"910/FA2/varlen_fwd",

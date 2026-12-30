@@ -55,6 +55,8 @@ struct FwdLaunchArgs {
     uint8_t* kvSeqDevice;
     uint8_t* workspaceDevice;
     uint8_t* tilingDevice;
+    uint8_t* kPreprocessDevice; // Preprocessing writes padded K in NZ layout for attention to read.
+    uint8_t* vPreprocessDevice; // Preprocessing writes padded V in NZ layout for attention to read.
 };
 
 // Cross-frontend ABI guard: the host TU builds FwdLaunchArgs and ASC TUs

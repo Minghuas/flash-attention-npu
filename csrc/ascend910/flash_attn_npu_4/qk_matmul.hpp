@@ -14,6 +14,7 @@
 #define CATLASS_GEMM_BLOCK_MMAD_QK_HPP_T
 
 #include "catlass/catlass.hpp"
+#include "kv_preprocess.hpp"
 #include "catlass/arch/resource.hpp"
 #include "catlass/coord.hpp"
 #include "catlass/gemm/dispatch_policy.hpp"
@@ -302,7 +303,8 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
                                       uint32_t nIdx, uint32_t nLoop, uint32_t blockSize, uint32_t strideKV,
                                       bool = false, AscendC::GlobalTensor<ElementB> = AscendC::GlobalTensor<ElementB>(),
                                       uint64_t = 0, AscendC::GlobalTensor<int32_t> = AscendC::GlobalTensor<int32_t>(),
-                                      uint32_t = 0, uint32_t = 0, uint32_t qL1Offset = 0)
+                                      uint32_t = 0, uint32_t = 0, uint32_t qL1Offset = 0,
+                                      uint32_t preprocessKvSeqlen = 0, uint32_t nzTokenStart = 0)
     {
         uint32_t rowNum = actualOriShape[COORD_DIM0];
         uint32_t stackSeqTile = actualOriShape[COORD_DIM1];
@@ -367,9 +369,14 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
                 nActual = actualShape.n();
                 layoutBInL1 = LayoutBInL1::template MakeLayout<ElementB>(kActual, nActual);
 
-                auto layoutBTile = layoutB.GetTileLayout(MakeCoord(kActual, nActual));
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1KPingPongFlag);
-                copyGmToL1B(l1BTensor[l1KPingPongFlag], gB[gBOffset], layoutBInL1, layoutBTile);
+                if (preprocessKvSeqlen != 0) {
+                    KVPreprocess::LoadNZTile(l1BTensor[l1KPingPongFlag], gB, strideKV, preprocessKvSeqlen,
+                                             nzTokenStart + nL1Idx * l1NDynamic, nActual);
+                } else {
+                    auto layoutBTile = layoutB.GetTileLayout(MakeCoord(kActual, nActual));
+                    copyGmToL1B(l1BTensor[l1KPingPongFlag], gB[gBOffset], layoutBInL1, layoutBTile);
+                }
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1KPingPongFlag);
             }
             uint32_t mL0Loop = CeilDiv(mActual, L0TileShape::M);

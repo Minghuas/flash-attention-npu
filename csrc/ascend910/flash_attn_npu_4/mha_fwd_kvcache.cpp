@@ -14,6 +14,7 @@
 #include "catlass/arch/cross_core_sync.hpp"
 #include "catlass/arch/resource.hpp"
 #include "fwd_resource.hpp"
+#include "kv_preprocess.hpp"
 #include "catlass/catlass.hpp"
 #include "catlass/epilogue/block/block_epilogue.hpp"
 #include "online_softmax.hpp"
@@ -98,6 +99,7 @@ class FAInferKernel {
         uint32_t qSBlockSize;
         uint32_t qNBlockSize;
         uint32_t kvSIdx;
+        uint32_t nzTokenStart;
         uint32_t kvSLoopNumTotal;
         uint32_t noSkipKvS;
         uint32_t slot;
@@ -204,6 +206,33 @@ class FAInferKernel {
             flashDecodeFlag = 0U;
         }
 
+        AscendC::GlobalTensor<int32_t> gActualKvseqlen;
+        gActualKvseqlen.SetGlobalBuffer((__gm__ int32_t*)params.actualKvseqlen);
+
+        // Group K/V tokens by head, pad the head dimension and convert ND to NZ before attention.
+        uint64_t kvPreprocessHeadStride = 0;
+        uint32_t vWidth = embedV;
+        GM_ADDR inputK = params.k;
+        GM_ADDR inputV = params.v;
+        if constexpr (INPUT_LAYOUT != FaiKenel::inputLayout::BNSD && !PAGED_CACHE_FLAG) {
+            // All launched cores, including those with no Q tiles, must join the barrier.
+            if (params.kPreprocessDevice != nullptr && params.vPreprocessDevice != nullptr) {
+                const uint32_t paddedHeadDim = KVPreprocess::PaddedHeadDim(embed);
+                // Select prefix sums for packed KV or a fixed token stride for each cache batch.
+                const bool packedKV = INPUT_LAYOUT == FaiKenel::inputLayout::TND && params.blockTables == nullptr &&
+                                      params.kvSeqlenAllocated == 0;
+                preprocessKvBatchStride = packedKV ? 0 : maxKvSeqlen;
+                preprocessKvSeqlen =
+                    packedKV ? static_cast<uint32_t>(gActualKvseqlen.GetValue(batch)) : batch * maxKvSeqlen;
+                kvPreprocessHeadStride = KVPreprocess::NZHeadStride(preprocessKvSeqlen, paddedHeadDim);
+                KVPreprocess::ExecuteBeforeAttention(resource, params, paddedHeadDim, preprocessKvSeqlen,
+                                                     kvPreprocessHeadStride);
+                inputK = params.kPreprocessDevice;
+                inputV = params.vPreprocessDevice;
+                vWidth = paddedHeadDim;
+            }
+        }
+
         // FD workspace sizing: reserve head of workspace for gLseFD/gOFD.
         uint64_t Lsesize = 0;
         uint64_t Losize = 0;
@@ -217,17 +246,15 @@ class FAInferKernel {
         AscendC::GlobalTensor<ElementQ> gQv;
         gQv.SetGlobalBuffer((__gm__ ElementQ*)params.qv);
         AscendC::GlobalTensor<ElementK> gK;
-        gK.SetGlobalBuffer((__gm__ ElementK*)params.k);
+        gK.SetGlobalBuffer((__gm__ ElementK*)inputK);
         AscendC::GlobalTensor<ElementK> gV;
-        gV.SetGlobalBuffer((__gm__ ElementK*)params.v);
+        gV.SetGlobalBuffer((__gm__ ElementK*)inputV);
         AscendC::GlobalTensor<ElementMask> gMask;
         gMask.SetGlobalBuffer((__gm__ ElementMask*)params.mask);
         AscendC::GlobalTensor<int32_t> gBlockTable;
         gBlockTable.SetGlobalBuffer((__gm__ int32_t*)(params.blockTables));
         AscendC::GlobalTensor<int32_t> gActualQseqlen;
         gActualQseqlen.SetGlobalBuffer((__gm__ int32_t*)params.actualQseqlen);
-        AscendC::GlobalTensor<int32_t> gActualKvseqlen;
-        gActualKvseqlen.SetGlobalBuffer((__gm__ int32_t*)params.actualKvseqlen);
         AscendC::GlobalTensor<int32_t> gSeqUsedQ;
         gSeqUsedQ.SetGlobalBuffer((__gm__ int32_t*)params.seqUsedQ);
         AscendC::GlobalTensor<int32_t> gSeqUsedKv;
@@ -311,7 +338,7 @@ class FAInferKernel {
             // Preserve the production <=256 layout byte for byte.
             kDynNum = RoundUp(embed, NUM_128);
             kDynNum = kDynNum < NUM_256 ? NUM_256 : kDynNum;
-            uint32_t maxQKPL1Size = L1_MAX_SIZE - embedV * kvStackLen * sizeof(ElementV);
+            uint32_t maxQKPL1Size = L1_MAX_SIZE - vWidth * kvStackLen * sizeof(ElementV);
             uint32_t maxQL1Size = Q_TILE_CEIL * kDynNum * sizeof(ElementQ);
             uint32_t maxNDynNum =
                 ((maxQKPL1Size - maxQL1Size) / kDynNum / sizeof(ElementV) / DOUBLE_BUFFER) / NUM_32 * NUM_32;
@@ -321,7 +348,7 @@ class FAInferKernel {
             kPVDynNum = nDynNum * kDynNum / BlockMmadPV::L1TileShape::M;
             vL1Stages = 1U;
             vSegLen = kvStackLen;
-            vSliceWidth = embedV;
+            vSliceWidth = vWidth;
         }
 
         uint32_t L1_QK_SIZE = qL1Rows * qL1DynNum * sizeof(ElementQ);
@@ -391,6 +418,11 @@ class FAInferKernel {
             strideV = PAGED_CACHE_FLAG ? fARuntimeData->valueTokenStride : static_cast<uint64_t>(kvHeads * embedV);
             kvHeadStrideK = PAGED_CACHE_FLAG ? fARuntimeData->keyHeadStride : static_cast<uint64_t>(embed);
             kvHeadStrideV = PAGED_CACHE_FLAG ? fARuntimeData->valueHeadStride : static_cast<uint64_t>(embedV);
+        }
+        if (kvPreprocessHeadStride != 0U) {
+            // Set the NZ strides for tokens within a head and for consecutive heads.
+            strideK = strideV = vWidth;
+            kvHeadStrideK = kvHeadStrideV = kvPreprocessHeadStride;
         }
         // Q/K/V are read with the input layout's strides (BNSD stays zero-copy), but
         // O is always addressed with BSND semantics so the returned tensor is a
@@ -707,8 +739,9 @@ class FAInferKernel {
         if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {
             prevQSeqlenSum = static_cast<uint32_t>(gActualQseqlen.GetValue(BIdx));
             if constexpr (!PAGED_CACHE_FLAG) {
+                const uint32_t kvBatchStride = appendKVFlag ? kvCacheSeqlen : preprocessKvBatchStride;
                 prevKvSeqlenSum =
-                    appendKVFlag ? BIdx * kvCacheSeqlen : static_cast<uint32_t>(gActualKvseqlen.GetValue(BIdx));
+                    kvBatchStride ? BIdx * kvBatchStride : static_cast<uint32_t>(gActualKvseqlen.GetValue(BIdx));
             }
         } else {
             // BSND / BNSD: Q/O/LSE per-batch storage step is maxQSeqlen.
@@ -749,8 +782,10 @@ class FAInferKernel {
         } else {
             qBOffset = static_cast<uint64_t>(prevQSeqlenSum) * strideQ;
             if constexpr (!PAGED_CACHE_FLAG) {
-                kBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideK;
-                vBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideV;
+                if (preprocessKvSeqlen == 0) {
+                    kBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideK;
+                    vBOffset = static_cast<uint64_t>(prevKvSeqlenSum) * strideV;
+                }
             } else {
                 blockBOffset = static_cast<uint64_t>(BIdx) * blockTableStride;
             }
@@ -1058,6 +1093,8 @@ class FAInferKernel {
                 desc.qSBlockSize = qSBlockSize;
                 desc.qNBlockSize = qNBlockSize;
                 desc.kvSIdx = kvSIdxLocal;
+                // Save this stack's NZ token offset for the delayed PV operation.
+                desc.nzTokenStart = prevKvSeqlenSum + kvSIdxLocal * kvStackLen;
                 desc.kvSLoopNumTotal = kvSLoopNumTotal;
                 desc.noSkipKvS = noSkipKvS;
                 desc.slot = curStackTileMod;
@@ -1097,7 +1134,8 @@ class FAInferKernel {
                     } else if (segNum == 1U) {
                         blockMmadQK(gQ[gmOffsetQ], gQKSrc[qkSrcOffset], gS[gmOffsetS], gBlockTable, layoutQTemp,
                                     layoutKTemp, layOutS, actualBlockShapeQK, kvSIdxLocal, kvSLoopNumTotal,
-                                    pagedBlockSize, strideK, doCopyback, gK[gmOffsetK], qkCacheOffset);
+                                    pagedBlockSize, strideK, doCopyback, gK[gmOffsetK], qkCacheOffset,
+                                    AscendC::GlobalTensor<int32_t>(), 0, 0, 0, preprocessKvSeqlen, desc.nzTokenStart);
                     } else {
                         LayoutQ layoutSegmentQ(segRows, embed, static_cast<uint32_t>(qHeadStride));
                         LayoutS layoutSegmentS(segRows, desc.stackSeqTile, stackSeqTilePad);
@@ -1109,7 +1147,8 @@ class FAInferKernel {
                                         gS[gmOffsetS + seg * segRows * stackSeqTilePad], gBlockTable, layoutSegmentQ,
                                         layoutKTemp, layoutSegmentS, segmentShapeQK, kvSIdxLocal, kvSLoopNumTotal,
                                         pagedBlockSize, strideK, doCopyback, gK[gmOffsetK + kHeadOffset], qkCacheOffset,
-                                        AscendC::GlobalTensor<int32_t>(), 0, 0, seg * segL1Stride);
+                                        AscendC::GlobalTensor<int32_t>(), 0, 0, seg * segL1Stride, preprocessKvSeqlen,
+                                        desc.nzTokenStart);
                         }
                     }
                 }
@@ -1220,7 +1259,8 @@ class FAInferKernel {
                     blockMmadPV(gP[gmOffsetP], gPVSrc[pvDesc.gmOffsetVSrc], gOTmp[gmOffsetOTmp], gBlockTable,
                                 layoutPTemp, layoutVTemp, layoutOTmp, actualBlockShapePV, pvDesc.kvSIdx,
                                 pvDesc.kvSLoopNumTotal, pagedBlockSize, pvDesc.noSkipKvS, strideV, blockStackNum,
-                                softmaxReady, pvDesc.doCopyback, gV[pvDesc.gmOffsetV], pvDesc.pvCacheOffset);
+                                softmaxReady, pvDesc.doCopyback, gV[pvDesc.gmOffsetV], pvDesc.pvCacheOffset,
+                                AscendC::GlobalTensor<int32_t>(), 0, 0, true, preprocessKvSeqlen, pvDesc.nzTokenStart);
                 } else {
                     uint32_t pvSegN = AscendC::Std::min(pvDesc.qNBlockSize, groupSize);
                     uint32_t pvSegNum = CeilDiv(pvDesc.qNBlockSize, pvSegN);
@@ -1236,7 +1276,8 @@ class FAInferKernel {
                                     layoutVTemp, layoutSegmentO, segmentShapePV, pvDesc.kvSIdx, pvDesc.kvSLoopNumTotal,
                                     pagedBlockSize, pvDesc.noSkipKvS, strideV, blockStackNum, softmaxReady,
                                     pvDesc.doCopyback, gV[pvDesc.gmOffsetV + vHeadOffset], pvDesc.pvCacheOffset,
-                                    AscendC::GlobalTensor<int32_t>(), 0, 0, seg == 0);
+                                    AscendC::GlobalTensor<int32_t>(), 0, 0, seg == 0, preprocessKvSeqlen,
+                                    pvDesc.nzTokenStart);
                     }
                 }
                 Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(pvReady);
@@ -1328,6 +1369,8 @@ class FAInferKernel {
     uint64_t qvHeadStride;
     // MLA absorbed: rope K cache page stride; latent K uses value stride.
     uint64_t keyPageStride;
+    uint32_t preprocessKvSeqlen = 0;
+    uint32_t preprocessKvBatchStride = 0;
     uint64_t kvHeadStrideK;
     uint64_t kvHeadStrideV;
     // Output row pitch: qHeads * embedV (contiguous BSND for every input layout).
@@ -1356,11 +1399,11 @@ template <typename InputDtypeQ = half, typename InputDtypeKv = half, typename In
           bool PagedCacheFlag = false, FaiKenel::MaskType maskCategory = FaiKenel::MaskType::NO_MASK,
           FaiKenel::inputLayout inLayout = FaiKenel::inputLayout::TND,
           Epilogue::LseModeT lseMode = Epilogue::LseModeT::NONE, bool HAS_SOFTCAP = false>
-__global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask,
-                                   GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse, GM_ADDR actualQseqlen,
-                                   GM_ADDR actualKvseqlen, GM_ADDR workspace, GM_ADDR tiling, GM_ADDR runtime,
-                                   uint64_t blockTableStride, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv,
-                                   int64_t kvSeqlenAllocated, GM_ADDR sink, GM_ADDR qv = nullptr)
+__global__ __aicore__ void
+FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse,
+        GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR workspace, GM_ADDR tiling, GM_ADDR runtime,
+        uint64_t blockTableStride, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv, int64_t kvSeqlenAllocated, GM_ADDR sink,
+        GM_ADDR qv = nullptr, GM_ADDR kPreprocessDevice = nullptr, GM_ADDR vPreprocessDevice = nullptr)
 {
     AscendC::SetSyncBaseAddr(fftsAddr);
 
@@ -1425,6 +1468,8 @@ __global__ __aicore__ void FAInfer(uint64_t fftsAddr, GM_ADDR q, GM_ADDR k, GM_A
         q,    k,         v,      mask,    blockTables,      actualQseqlen, actualKvseqlen, o,
         lse,  workspace, tiling, runtime, blockTableStride, seqUsedQ,      seqUsedKv,      kvSeqlenAllocated,
         sink, qv};
+    params.kPreprocessDevice = kPreprocessDevice;
+    params.vPreprocessDevice = vPreprocessDevice;
     FAInferKernelType flashAttnInfer;
     flashAttnInfer(params);
 }

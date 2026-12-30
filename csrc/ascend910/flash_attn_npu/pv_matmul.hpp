@@ -14,6 +14,7 @@
 #define CATLASS_GEMM_BLOCK_MMAD_PV_HPP_T
 
 #include "catlass/catlass.hpp"
+#include "kv_preprocess.hpp"
 #include "catlass/arch/resource.hpp"
 #include "catlass/coord.hpp"
 #include "catlass/gemm/dispatch_policy.hpp"
@@ -164,7 +165,8 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                                       AscendC::GlobalTensor<ElementB> gBCache = AscendC::GlobalTensor<ElementB>(),
                                       uint64_t cacheRowBase = 0,
                                       AscendC::GlobalTensor<int32_t> gCacheTable = AscendC::GlobalTensor<int32_t>(),
-                                      uint32_t cachePageSize = 0, uint32_t cacheTableBase = 0, bool firstSegment = true)
+                                      uint32_t cachePageSize = 0, uint32_t cacheTableBase = 0, bool firstSegment = true,
+                                      uint32_t preprocessKvSeqlen = 0, uint32_t nzTokenStart = 0)
     {
         (void)doCopyback;
         (void)gBCache;
@@ -218,8 +220,12 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
         } else {
             getBlockShape(actualShape, stackSeqTile);
             getKVOffset(gBOffset, nIdx, strideKV);
-            auto layoutBTile = layoutB.GetTileLayout(MakeCoord(actualShape.k(), actualShape.n()));
-            copyGmToL1B(l1BTensor, gB[gBOffset], layoutBInL1, layoutBTile);
+            if (preprocessKvSeqlen != 0) {
+                KVPreprocess::LoadNZTile(l1BTensor, gB, strideKV, preprocessKvSeqlen, nzTokenStart, stackSeqTile);
+            } else {
+                auto layoutBTile = layoutB.GetTileLayout(MakeCoord(actualShape.k(), actualShape.n()));
+                copyGmToL1B(l1BTensor, gB[gBOffset], layoutBInL1, layoutBTile);
+            }
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);

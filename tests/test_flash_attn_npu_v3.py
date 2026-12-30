@@ -15,6 +15,7 @@ from tests.common.attention_ref import (
     ref_flash_attention_pair,
 )
 from tests.common.compare import assert_fa_close
+from tests.common.kv_preprocess import check_kv_preprocess_allocation
 from tests.common.test_utils import (
     CrossPrefix950Mixin,
     gather_paged_kv,
@@ -302,6 +303,48 @@ test_cases = [
     # head_dim <=256 controls for the same shapes (regression guard).
     (torch.float16, 1, 32, 8, 1, 2048, 256, 1, 128, True, "TND", False, -1, -1, 0.0, 4, False),
     (torch.bfloat16, 1, 16, 2, 64, 2048, 256, 1, 128, True, "TND", False, -1, -1, 0.0, 2, False),
+    # KV preprocessing: dense and paged caches with uniform KV lengths.
+    (torch.float16, 1, 2, 1, 1024, 2048, 64, 0, 128, False, "BSND", False, -1, -1, 0.0, 1, False),
+    (
+        torch.bfloat16,
+        2,
+        3,
+        1,
+        (1025, 1280),
+        3072,
+        72,
+        1,
+        128,
+        True,
+        "TND",
+        True,
+        -1,
+        -1,
+        0.0,
+        1,
+        False,
+    ),
+    (torch.bfloat16, 1, 4, 2, 1153, 3584, 128, 1, 128, False, "BSND", False, -1, -1, 0.0, 1, False),
+    (
+        torch.float16,
+        2,
+        2,
+        1,
+        (1024, 1153),
+        2560,
+        88,
+        0,
+        128,
+        False,
+        "TND",
+        True,
+        -1,
+        -1,
+        0.0,
+        1,
+        False,
+    ),
+    (torch.float16, 3, 1, 1, 2048, 2560, 64, 1, 128, False, "BSND", False, -1, -1, 0.0, 1, False),
 ]
 
 
@@ -351,7 +394,11 @@ def test_fa_kvcache_ops(
 
     block_size = 128
     gen = torch.Generator().manual_seed(1234)
-    if is_varied:
+    if isinstance(q_seqlen, tuple):
+        q_sequences = list(q_seqlen)
+        q_seqlen = max(q_sequences)
+        kv_sequences = [kv_seqlen] * batch_size
+    elif is_varied:
         q_sequences, kv_sequences = make_varlen_seqlens(batch_size, q_seqlen, kv_seqlen, seed=1234)
     else:
         q_sequences = [q_seqlen] * batch_size
@@ -787,6 +834,12 @@ func_cases = [
     (torch.bfloat16, 5, 24, 4, 129, 127, 59, True, True, -1, -1, 0.0),
     (torch.float16, 7, 40, 8, 511, 513, 101, True, False, -1, -1, 0.0),
     (torch.bfloat16, 4, 10, 1, 65, 8192, 201, False, True, -1, -1, 0.0),
+    # KV preprocessing: padded and aligned head dimensions, full and partial KV tiles.
+    (torch.bfloat16, 2, 8, 1, 256, 513, 72, True, False, -1, -1, 0.0),
+    (torch.float16, 1, 8, 2, 512, 512, 128, True, False, -1, -1, 0.0),
+    (torch.bfloat16, 1, 5, 1, 640, 1025, 64, True, True, -1, -1, 0.0),
+    (torch.float16, 2, 8, 1, 384, 511, 88, True, True, -1, -1, 0.0),
+    (torch.bfloat16, 1, 8, 2, 513, 575, 192, True, False, -1, -1, 0.0),
 ]
 
 
@@ -1200,6 +1253,12 @@ varlen_cases = [
     (torch.float16, 3, 10, 2, 127, 129, 35, False, -1, -1, 0.0, True),
     (torch.float16, 7, 40, 8, 511, 513, 101, True, 127, 0, 0.0, True),
     (torch.bfloat16, 4, 10, 1, 65, 8192, 201, True, -1, -1, 0.0, True),
+    # KV preprocessing: packed sequences with unaligned boundaries and partial KV tiles.
+    (torch.float16, 2, 8, 1, 545, 601, 72, True, -1, -1, 0.0, True),
+    (torch.bfloat16, 2, 8, 1, 288, 321, 64, False, -1, -1, 0.0, False),
+    (torch.float16, 1, 8, 2, 544, 577, 128, False, -1, -1, 0.0, False),
+    (torch.bfloat16, 2, 8, 1, 416, 703, 88, True, -1, -1, 0.0, False),
+    (torch.float16, 2, 4, 1, 544, 641, 192, False, -1, -1, 0.0, True),
 ]
 
 
@@ -3071,3 +3130,7 @@ class TestCrossPrefix950(CrossPrefix950Mixin):
         )[0]
         for got, target in zip(grads, torch.autograd.grad(ref, inp, dy)):
             assert float((got.float() - target.float()).norm() / target.float().norm()) < 0.002
+
+
+def test_kv_preprocess_allocation():
+    check_kv_preprocess_allocation("flash_attn_npu_3")
