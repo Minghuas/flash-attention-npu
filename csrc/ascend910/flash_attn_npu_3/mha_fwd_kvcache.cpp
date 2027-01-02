@@ -655,8 +655,15 @@ class FAInferKernel {
                 uint32_t fusedHeadTile = 0;
                 if (fusedTask) {
                     if (taskIdxCurBatch < fusedShape.normTasks) {
-                        qSBlockIdxCur = taskIdxCurBatch / fusedShape.normHeadBlocks;
-                        qNBlockIdxCur = taskIdxCurBatch % fusedShape.normHeadBlocks;
+                        // S-major traversal assigns consecutive Q blocks of the same head to adjacent tasks.
+                        if (INPUT_LAYOUT == FaiKenel::inputLayout::BSND && MASK_TYPE == FaiKenel::MaskType::NO_MASK &&
+                            qHeads == kvHeads && !mlaAbsorbed) {
+                            qNBlockIdxCur = taskIdxCurBatch / fusedShape.normQBlocks;
+                            qSBlockIdxCur = taskIdxCurBatch % fusedShape.normQBlocks;
+                        } else {
+                            qSBlockIdxCur = taskIdxCurBatch / fusedShape.normHeadBlocks;
+                            qNBlockIdxCur = taskIdxCurBatch % fusedShape.normHeadBlocks;
+                        }
                         fusedHeadTile = fusedShape.normHeadTile;
                     } else {
                         qSBlockIdxCur = fusedShape.normQBlocks;

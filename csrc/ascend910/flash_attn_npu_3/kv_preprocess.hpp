@@ -93,16 +93,21 @@ inline double EstimateTndScans(int64_t totalQ, int64_t totalK, int64_t batch, in
 }
 
 // Minimum number of visible scans of one KV head. Zero keeps the original ND layout.
-inline uint32_t MinScans(int64_t dim, int64_t heads, int64_t k)
+inline uint32_t MinScans(int64_t dim, int64_t heads, int64_t k, bool sMajorMha)
 {
     if (dim % NZ_DIM_ALIGNMENT != 0) {
-        return 2;
+        return sMajorMha ? 4 : 2;
     }
-    if (dim != 256 && (dim != 128 || heads > 1)) {
-        return 16;
+    if (heads == 1 && (dim == 128 || dim == 256)) {
+        // Check the per-batch K+V size before enabling single-head preprocessing.
+        return 4 * k * dim >= (128LL << 20) ? 256 : 0;
     }
-    // When heads == 1 and dim is 128 or 256, require at least 128 MiB of K+V per batch and 256 scans.
-    return heads == 1 && 4 * k * dim >= (128LL << 20) ? 256 : 0;
+    if (dim == 256) {
+        // Check the source token stride and KV length for D256 S-major preprocessing.
+        const int64_t tokenStrideBytes = heads * dim * sizeof(uint16_t);
+        return sMajorMha && tokenStrideBytes % (16 * 1024) == 0 && k <= 65536 ? 64 : 0;
+    }
+    return sMajorMha && dim != 128 ? 8 : 16;
 }
 
 // Check whether one NZ buffer fits in a cached block or in free HBM within the process limit.
@@ -146,8 +151,9 @@ inline void AllocateBuffers(const at::Tensor& query, const at::Tensor& key, cons
         return;
     }
 
-    // Minimum KV reuse count required to enable NZ preprocessing.
-    uint32_t minScans = MinScans(dim, heads, maxKvSeqlen);
+    // Select the minimum KV reuse count based on head dimension and traversal order.
+    const bool sMajorMha = query.defined() && query.dim() == 4 && !causal && qHeads == heads && heads > 1;
+    uint32_t minScans = MinScans(dim, heads, maxKvSeqlen, sMajorMha);
     if (minScans == 0) {
         return;
     }
@@ -351,13 +357,13 @@ ExecuteBeforeAttention(Resource& resource, const KernelCommon::FAIKernelParams& 
             slot ^= 1U;
         }
     }
+    // Drain both slots before attention reuses their events and local memory.
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 #elif defined(__DAV_C220_VEC__)
     // Number AIV workers after the AICs using the flattened AIV block IDs.
     const uint32_t worker = cubeWorkers + GetBlockIdx();
     DataCopyExtParams load{TILE_TOKENS, headDim * 2U, (source.tokenStride - headDim) * 2U, 0, 0};
-    // Drain both slots before attention reuses their events and local memory.
     const DataCopyPadExtParams<uint16_t> zero{true, 0, static_cast<uint8_t>(paddedHeadDim - headDim), 0};
     const CopyRepeatParams reorder{TILE_TOKENS, 1, 1, headDimGroups};
 
@@ -408,13 +414,13 @@ ExecuteBeforeAttention(Resource& resource, const KernelCommon::FAIKernelParams& 
             slot ^= 1U;
         }
     }
+    // Drain both slots before attention reuses their events and local memory.
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     SetVectorMask<int8_t>(~uint64_t{0}, ~uint64_t{0});
 #endif
     // Synchronize all AICs and AIVs before attention reads the NZ buffers.
     SyncAll<false>();
-    // Drain both slots before attention reuses their events and local memory.
 }
 
 // Load a KV tile from one or two NZ blocks in GM into L1.
