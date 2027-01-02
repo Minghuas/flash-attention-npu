@@ -113,6 +113,16 @@ struct FAIKernelParams {
     {}
 };
 
+// Minimize active cores without increasing the wave count.
+__aicore__ inline uint32_t GetLaunchCoreNum(uint32_t cores, uint64_t tasks)
+{
+    if (cores == 0 || tasks <= cores) {
+        return cores;
+    }
+    const uint64_t waves = 1 + (tasks - 1) / cores;
+    return static_cast<uint32_t>(1 + (tasks - 1) / waves);
+}
+
 __aicore__ inline uint32_t GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize, bool mlaDecodePerf = false)
 {
     uint32_t qNBlockTile = (qSeqlen != 0) ? (Q_TILE_CEIL / qSeqlen) / N_SPLIT_HELPER * N_SPLIT_HELPER : Q_TILE_CEIL;

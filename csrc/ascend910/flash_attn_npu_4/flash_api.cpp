@@ -633,8 +633,7 @@ std::vector<at::Tensor> mha_fwd(
                 launchBlockDim = needCoreNum;
             }
         } else if (totalTaskNum > 0U) {
-            // Non-FD: one task per AICore, so idle cores need not be launched.
-            launchBlockDim = std::min(blockDim, totalTaskNum);
+            launchBlockDim = KernelCommon::GetLaunchCoreNum(std::min(blockDim, totalTaskNum), totalTaskNum);
         }
         // Fused task geometry is built from the full core count; keep that
         // independent of the (possibly shrunken) launch size.
@@ -731,12 +730,6 @@ std::vector<at::Tensor> mha_fwd(
         const int64_t kvSeqlen = packedTnd ? max_seqlen_k_.value_or(0) : k.size(1);
         KVPreprocess::AllocateBuffers(q, k, v, batch_size, kvSeqlen, seqlen_q, num_heads, is_causal, &kBuffer,
                                       &vBuffer);
-        // Use all cores when dense BSND preprocessing has enough data per core.
-        constexpr size_t minPreprocessBytesPerCore = 64U << 10;
-        if (denseBsnd && launchBlockDim < blockDim && kBuffer.defined() &&
-            (kBuffer.nbytes() + vBuffer.nbytes()) >= blockDim * minPreprocessBytesPerCore) {
-            launchBlockDim = blockDim;
-        }
     } else if (canPreprocess && !use_explicit_metadata && !is_varlen_kv && seqused_k_ && maxKVSeqlenCalc >= 2048) {
         KVPreprocess::AllocateBuffers({}, k, v, batch_size, maxKVSeqlenCalc, maxQSeqlenCalc, num_heads, is_causal,
                                       &kBuffer, &vBuffer, totalTndQ);
@@ -747,7 +740,7 @@ std::vector<at::Tensor> mha_fwd(
     // 2=BNSD); dtype and paged/causal are resolved inside the dispatch.
     // flashDecodeFlag only affects tiling (fa_split), not a FAInfer template arg.
     FwdLaunchArgs fwd_args;
-    fwd_args.launchBlockDim = launchBlockDim;
+    fwd_args.launchBlockDim = kBuffer.defined() ? blockDim : launchBlockDim;
     fwd_args.aclStream = aclStream;
     fwd_args.fftsAddr = fftsAddr;
     fwd_args.is_bf16 = is_bf16;

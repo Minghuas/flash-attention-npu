@@ -521,7 +521,12 @@ std::vector<at::Tensor> mha_fwd(
             wsSplit = partialRowsUpper * (static_cast<int64_t>(head_size_v) + 1) * sizeof(float);
         }
         workspace_tensor = at::empty({wsBase + wsSplit}, at::device(at::kPrivateUse1).dtype(at::kByte));
-        launchBlockDim = blockDim;
+        // Derive the task count on host to avoid reading back AICPU metadata.
+        if (!is_varlen_q && !seqused_q_ && !paged_KV && !appendKV && !mlaDecodePerfShape) {
+            const auto shape = fa_fused::MakeTaskShape(seqlen_q, num_heads, num_heads_k, batch_size, blockDim, true);
+            launchBlockDim =
+                KernelCommon::GetLaunchCoreNum(blockDim, static_cast<uint64_t>(batch_size) * shape.totalTasks);
+        }
         if (mlaDecodePerfShape && !is_local) {
             const uint32_t groupSize = static_cast<uint32_t>(num_heads / num_heads_k);
             const uint32_t qNBlockTile = fa_split::GetQNBlockTile(1U, groupSize, true);
@@ -682,8 +687,11 @@ std::vector<at::Tensor> mha_fwd(
             if (needCoreNum != 0) {
                 launchBlockDim = needCoreNum;
             }
-        } else if ((paged_KV || seqused_k_.has_value() || appendKV) && totalTaskNum > 0U) {
-            launchBlockDim = std::min(blockDim, totalTaskNum);
+        } else if (totalTaskNum > 0U) {
+            if (paged_KV || seqused_k_.has_value() || appendKV) {
+                launchBlockDim = std::min(blockDim, totalTaskNum);
+            }
+            launchBlockDim = KernelCommon::GetLaunchCoreNum(launchBlockDim, totalTaskNum);
         }
         tiling_cpu_ptr->shapeCoreNum = blockDim;
 
@@ -793,7 +801,7 @@ std::vector<at::Tensor> mha_fwd(
     auto aclStream = c10_npu::getCurrentNPUStream().stream(false);
 
     FwdLaunchArgs fwd_args;
-    fwd_args.launchBlockDim = launchBlockDim;
+    fwd_args.launchBlockDim = kBuffer.defined() ? blockDim : launchBlockDim;
     fwd_args.aclStream = aclStream;
     fwd_args.fftsAddr = fftsAddr;
     fwd_args.is_bf16 = is_bf16;

@@ -183,6 +183,14 @@ class FAInferKernel {
         AscendC::GlobalTensor<int32_t> gActualKvseqlen;
         gActualKvseqlen.SetGlobalBuffer((__gm__ int32_t*)params.actualKvseqlen);
 
+#ifdef __DAV_C220_VEC__
+        const uint32_t coreIdx = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
+#else
+        const uint32_t coreIdx = AscendC::GetBlockIdx();
+#endif
+        uint32_t coreNum = AscendC::GetBlockNum();
+        taskCoreNum = fATilingData->shapeCoreNum != 0U ? fATilingData->shapeCoreNum : coreNum;
+
         // Group K/V tokens by head, pad the head dimension and convert ND to NZ before attention.
         uint64_t kvPreprocessHeadStride = 0;
         uint32_t vWidth = embedV;
@@ -197,6 +205,13 @@ class FAInferKernel {
                 kvPreprocessHeadStride = KVPreprocess::NZHeadStride(preprocessKvSeqlen, paddedHeadDim);
                 KVPreprocess::ExecuteBeforeAttention(resource, params, paddedHeadDim, preprocessKvSeqlen,
                                                      kvPreprocessHeadStride);
+                // After the KV barrier, only attention workers initialize the pipeline.
+                if constexpr (!FLASH_DECODE_FLAG) {
+                    coreNum = GetLaunchCoreNum(coreNum, totalTaskNum);
+                    if (coreIdx >= coreNum || coreIdx >= totalTaskNum) {
+                        return;
+                    }
+                }
                 inputK = params.kPreprocessDevice;
                 inputV = params.vPreprocessDevice;
                 vWidth = paddedHeadDim;
@@ -296,8 +311,6 @@ class FAInferKernel {
         stridePret = static_cast<uint64_t>(maxQSeqlen * maxKvSeqlen);
         strideDrop = static_cast<uint64_t>(maxQSeqlen * CeilDiv(maxKvSeqlen, 8));
 
-        uint32_t coreIdx = AscendC::GetBlockIdx();
-        uint32_t coreNum = AscendC::GetBlockNum();
 #ifdef __DAV_C220_CUBE__
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
@@ -363,15 +376,12 @@ class FAInferKernel {
         epilogueOnlineSoftmax.init(resource, scaleValue, softcapValue, gPret, stridePret, gDrop, strideDrop,
                                    maxKvSeqlen, gAlibiSlopes);
         epilogueRescaleO.init(resource, dropoutValue);
-
-        coreIdx = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
 #endif
         uint32_t softmaxPingPongFlag = 0;
         embedRound = RoundUp(embed, FaiKenel::BLOCK_SIZE);
         embedRoundV = RoundUp(embedV, FaiKenel::BLOCK_SIZE);
         groupSize = qHeads / kvHeads;
         fusedTask = fATilingData->fusedTask != 0U && !PAGED_CACHE_FLAG && kvNewSeqlen == 0U && !FLASH_DECODE_FLAG;
-        taskCoreNum = fATilingData->shapeCoreNum != 0U ? fATilingData->shapeCoreNum : coreNum;
 
         totalQTokens = 0;
         if constexpr (INPUT_LAYOUT == FaiKenel::inputLayout::TND) {

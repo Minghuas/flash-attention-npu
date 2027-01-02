@@ -209,6 +209,14 @@ class FAInferKernel {
         AscendC::GlobalTensor<int32_t> gActualKvseqlen;
         gActualKvseqlen.SetGlobalBuffer((__gm__ int32_t*)params.actualKvseqlen);
 
+#ifdef __DAV_C220_VEC__
+        const uint32_t coreIdx = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
+#else
+        const uint32_t coreIdx = AscendC::GetBlockIdx();
+#endif
+        uint32_t coreNum = AscendC::GetBlockNum();
+        taskCoreNum = fATilingData->shapeCoreNum != 0U ? fATilingData->shapeCoreNum : coreNum;
+
         // Group K/V tokens by head, pad the head dimension and convert ND to NZ before attention.
         uint64_t kvPreprocessHeadStride = 0;
         uint32_t vWidth = embedV;
@@ -227,6 +235,13 @@ class FAInferKernel {
                 kvPreprocessHeadStride = KVPreprocess::NZHeadStride(preprocessKvSeqlen, paddedHeadDim);
                 KVPreprocess::ExecuteBeforeAttention(resource, params, paddedHeadDim, preprocessKvSeqlen,
                                                      kvPreprocessHeadStride);
+                // After the KV barrier, only attention workers initialize the pipeline.
+                if (flashDecodeFlag == 0U) {
+                    coreNum = GetLaunchCoreNum(coreNum, totalTaskNum);
+                    if (coreIdx >= coreNum || coreIdx >= totalTaskNum) {
+                        return;
+                    }
+                }
                 inputK = params.kPreprocessDevice;
                 inputV = params.vPreprocessDevice;
                 vWidth = paddedHeadDim;
@@ -292,11 +307,6 @@ class FAInferKernel {
             gQ,   gK, gV, gMask, gBlockTable, gActualQseqlen, gActualKvseqlen, gO, gLse, gLseFD,
             gOFD, gS, gP, gOTmp, gOUpdate,    gSeqUsedQ,      gSeqUsedKv,      gK, gV,   gQv};
 
-        uint32_t coreIdx = AscendC::GetBlockIdx();
-        uint32_t coreNum = AscendC::GetBlockNum();
-        // Fused task geometry is built from the full core count; the launch may
-        // use fewer cores (idle ones are not started).
-        taskCoreNum = fATilingData->shapeCoreNum != 0U ? fATilingData->shapeCoreNum : coreNum;
 #ifdef __DAV_C220_CUBE__
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
@@ -388,8 +398,6 @@ class FAInferKernel {
         const float rescaleThreshold = exactMaxNeeded ? 0.0f : 4.0f;
         epilogueOnlineSoftmax.init(resource, scaleValue, softcapValue, rescaleThreshold);
         epilogueRescaleO.init(resource);
-
-        coreIdx = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
 #endif
         uint32_t softmaxPingPongFlag = 0;
         // Addressing is derived from the (compile-time) input layout.

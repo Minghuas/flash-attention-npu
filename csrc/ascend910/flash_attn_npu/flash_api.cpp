@@ -624,7 +624,7 @@ std::vector<at::Tensor> mha_fwd_kvcache(
                 launchBlockDim = needCoreNum;
             }
         } else if (totalTaskNum > 0U) {
-            launchBlockDim = std::min(blockDim, totalTaskNum);
+            launchBlockDim = KernelCommon::GetLaunchCoreNum(std::min(blockDim, totalTaskNum), totalTaskNum);
         }
         tiling_cpu_ptr->shapeCoreNum = blockDim;
 
@@ -709,7 +709,7 @@ std::vector<at::Tensor> mha_fwd_kvcache(
     // runtime entry picks the layout from fwd_args.layout. Flash-decode is a runtime
     // tiling flag read by the kernel.
     FwdLaunchArgs fwd_args;
-    fwd_args.blockDim = launchBlockDim;
+    fwd_args.blockDim = kBuffer.defined() ? blockDim : launchBlockDim;
     fwd_args.aclStream = aclStream;
     fwd_args.fftsAddr = fftsAddr;
     fwd_args.is_bf16 = is_bf16;
@@ -833,6 +833,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
     uint8_t* tilingDevice = nullptr;
     at::Tensor workspace_tensor;
     uint32_t blockDim = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
+    uint32_t launchBlockDim = blockDim;
     bool has_softcap = (softcap > 0.0f);
 
     // init dropout
@@ -976,6 +977,8 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
             totalTaskNum += curTaskNum;
         }
         tiling_cpu_ptr->set_totalTaskNum(totalTaskNum);
+        tiling_cpu_ptr->shapeCoreNum = blockDim;
+        launchBlockDim = KernelCommon::GetLaunchCoreNum(blockDim, totalTaskNum);
         tiling_gpu_tensor = tiling_cpu_tensor.to(at::Device(at::kPrivateUse1));
         tilingDevice = static_cast<uint8_t*>(const_cast<void*>(tiling_gpu_tensor.data_ptr()));
     }
@@ -999,7 +1002,7 @@ std::vector<at::Tensor> mha_fwd(at::Tensor& q,                   // batch_size x
     // run kernel
     // Non-paged forward; the layout is carried by fwd_args.layout (BSND or BNSD).
     FwdLaunchArgs fwd_args;
-    fwd_args.blockDim = blockDim;
+    fwd_args.blockDim = kBuffer.defined() ? blockDim : launchBlockDim;
     fwd_args.aclStream = aclStream;
     fwd_args.fftsAddr = fftsAddr;
     fwd_args.is_bf16 = is_bf16;
@@ -1065,6 +1068,7 @@ std::vector<at::Tensor> mha_varlen_fwd(
     const c10::OptionalDeviceGuard device_guard(device_of(q));
     auto aclStream = c10_npu::getCurrentNPUStream().stream(false);
     uint32_t blockDim = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
+    uint32_t launchBlockDim = blockDim;
     at::Tensor workspace_tensor;
     at::Tensor mask_gpu_tensor;
     at::Tensor tiling_gpu_tensor;
@@ -1340,6 +1344,8 @@ std::vector<at::Tensor> mha_varlen_fwd(
             }
             tiling_cpu_ptr->set_totalTaskNum(totalTaskNum);
         }
+        tiling_cpu_ptr->shapeCoreNum = blockDim;
+        launchBlockDim = KernelCommon::GetLaunchCoreNum(blockDim, tiling_cpu_ptr->get_totalTaskNum());
         if (fusedTask && !has_dropout && !return_softmax) {
             tiling_gpu_tensor = GetCachedVarlenTiling(tiling_cpu_tensor);
         } else {
@@ -1381,7 +1387,7 @@ std::vector<at::Tensor> mha_varlen_fwd(
 
     // TND forward (varlen-packed Q/K/V); no flash-decode in the varlen path.
     FwdLaunchArgs fwd_args;
-    fwd_args.blockDim = blockDim;
+    fwd_args.blockDim = kBuffer.defined() ? blockDim : launchBlockDim;
     fwd_args.aclStream = aclStream;
     fwd_args.fftsAddr = fftsAddr;
     fwd_args.is_bf16 = is_bf16;
